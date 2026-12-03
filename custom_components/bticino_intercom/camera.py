@@ -5,7 +5,7 @@ import logging
 import re
 from collections import deque
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -21,6 +21,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.dt import utc_from_timestamp, utcnow
 from pybticino import AsyncAccount, SignalingClient
@@ -67,6 +68,38 @@ CALL_HOME_ANSWER_TIMEOUT_SECONDS = 60
 # one of them, arriving after the next offer went out, is not taken for the new
 # session's. A few are enough: they are only ever the last ones closed.
 ENDED_SESSIONS_REMEMBERED = 4
+
+# Netatmo's TURN credentials are short-lived. The browser receives them when it
+# opens the stream, so keep them fresh in the background rather than at offer
+# time, which would be too late for that session. Without a working relay a
+# phone on mobile data cannot reach the device at all.
+TURN_REFRESH_INTERVAL = timedelta(hours=1)
+
+
+def _candidate_type(candidate: str) -> str:
+    """Return the ICE candidate type (host, srflx, prflx, relay) for logging."""
+    parts = candidate.split()
+    if "typ" in parts and parts.index("typ") + 1 < len(parts):
+        return parts[parts.index("typ") + 1]
+    return "unknown"
+
+
+def _is_forwardable_candidate(candidate: str) -> bool:
+    """Return whether a browser ICE candidate is worth sending to the device.
+
+    Mirrors the official app, which forwards only UDP, non-loopback candidates.
+    Browsers also produce TCP candidates and mDNS host candidates (a random
+    ``<uuid>.local`` name instead of the LAN address); the device can use
+    neither, and with them in the exchange it took about 10 s to send its own
+    candidates, so a remote view started late or not at all.
+    """
+    parts = candidate.removeprefix("a=").removeprefix("candidate:").split()
+    if len(parts) < 6:
+        return True
+    transport, address = parts[2].lower(), parts[4].lower()
+    if transport != "udp":
+        return False
+    return not (address.endswith(".local") or address.startswith("127.") or address == "::1")
 
 
 async def async_setup_entry(
@@ -1105,7 +1138,9 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     return
                 candidate_str = ice.get("candidate", "")
                 sdp_m_line_index = ice.get("sdp_m_line_index", ice.get("sdpMLineIndex", 0))
-                _LOGGER.debug("Received remote ICE candidate (m=%d)", sdp_m_line_index)
+                _LOGGER.debug(
+                    "Received remote ICE candidate (m=%d, typ=%s)", sdp_m_line_index, _candidate_type(candidate_str)
+                )
                 send_message(
                     WebRTCCandidate(
                         RTCIceCandidateInit(
@@ -1333,6 +1368,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         if session_id != self._ha_session_id:
             # A candidate of a stream this camera no longer serves.
             return
+        if not _is_forwardable_candidate(candidate.candidate):
+            _LOGGER.debug("Dropping browser ICE candidate the device can't use: %s", candidate.candidate)
+            return
+        _LOGGER.debug("Browser ICE candidate (typ=%s)", _candidate_type(candidate.candidate))
         if not self._session_ready or not self._signaling_session_id:
             self._pending_candidates.append(candidate)
             return
@@ -1351,9 +1390,15 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         )
 
     async def async_added_to_hass(self) -> None:
-        """Fetch TURN servers when entity is added."""
+        """Fetch TURN servers when entity is added, and keep them fresh."""
         await super().async_added_to_hass()
+        await self._async_refresh_turn_servers()
+        self.async_on_remove(
+            async_track_time_interval(self.hass, self._async_refresh_turn_servers, TURN_REFRESH_INTERVAL)
+        )
 
+    async def _async_refresh_turn_servers(self, _now: datetime | None = None) -> None:
+        """Fetch TURN credentials; on failure keep the previous ones."""
         try:
             ice_servers_raw = await self._account.async_get_turn_servers()
             self._turn_servers = [
@@ -1364,7 +1409,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 )
                 for server in ice_servers_raw
             ]
-            _LOGGER.info("Loaded %d TURN/STUN servers", len(self._turn_servers))
+            # debug: this runs every hour for each camera
+            _LOGGER.debug("Loaded %d TURN/STUN servers", len(self._turn_servers))
         except Exception:
             _LOGGER.warning("Failed to fetch TURN servers, WebRTC may not work behind NAT")
 

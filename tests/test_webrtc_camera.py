@@ -2,6 +2,7 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
 from homeassistant.components.camera import CameraEntityFeature
 from homeassistant.core import HomeAssistant
@@ -568,3 +569,96 @@ async def test_poster_ignores_bridge_keyed_calls_with_several_external_units(
     )
 
     assert await camera.async_camera_image() == b"rtc-old"
+
+
+# --- Away from home: fresh TURN credentials and only the candidates the device uses ---
+
+
+async def test_turn_servers_refresh_keeps_previous_on_failure(hass, mock_setup_entry) -> None:
+    """A failed refresh must not wipe credentials that may still be valid."""
+    from pybticino.exceptions import ApiError
+
+    camera = _get_webrtc_camera(hass, mock_setup_entry)
+    camera._account.async_get_turn_servers = AsyncMock(
+        return_value=[{"urls": ["turn:turn.example:3478"], "username": "u1", "credential": "p1"}]
+    )
+    await camera._async_refresh_turn_servers()
+    assert [server.username for server in camera._turn_servers] == ["u1"]
+
+    camera._account.async_get_turn_servers = AsyncMock(side_effect=ApiError(502, "Bad Gateway"))
+    await camera._async_refresh_turn_servers()
+    assert [server.username for server in camera._turn_servers] == ["u1"]
+
+
+async def test_turn_servers_are_refreshed_periodically(hass, mock_setup_entry) -> None:
+    """Short-lived TURN credentials are fetched again on a timer, not only at startup."""
+    from datetime import timedelta
+
+    from homeassistant.util.dt import utcnow
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    from custom_components.bticino_intercom.camera import TURN_REFRESH_INTERVAL
+
+    camera = _get_webrtc_camera(hass, mock_setup_entry)
+    camera._account.async_get_turn_servers = AsyncMock(
+        return_value=[{"urls": ["turn:turn.example:3478"], "username": "fresh", "credential": "p"}]
+    )
+
+    async_fire_time_changed(hass, utcnow() + TURN_REFRESH_INTERVAL + timedelta(seconds=1))
+    await hass.async_block_till_done()
+
+    assert camera._account.async_get_turn_servers.await_count >= 1
+    assert [server.username for server in camera._turn_servers] == ["fresh"]
+
+
+@pytest.mark.parametrize(
+    ("candidate", "forward"),
+    [
+        ("candidate:1 1 udp 2122260223 192.168.1.10 54400 typ host generation 0", True),
+        ("candidate:3 1 udp 41885439 3.120.0.1 3478 typ relay raddr 93.40.1.2 rport 54400", True),
+        ("candidate:1 1 udp 2122260223 4f2c1e7a-0b7d-4c1e-9d2a-1b2c3d4e5f60.local 54400 typ host", False),
+        ("candidate:5 1 tcp 1518280447 192.168.1.10 9 typ host tcptype active", False),
+        ("candidate:6 1 udp 2122260223 127.0.0.1 54400 typ host", False),
+        ("a=candidate:1 1 UDP 2122260223 192.168.1.10 54400 typ host", True),
+        ("", True),
+    ],
+)
+def test_is_forwardable_candidate(candidate: str, forward: bool) -> None:
+    """Only UDP, non-loopback, non-mDNS candidates go to the device, like the official app."""
+    from custom_components.bticino_intercom.camera import _is_forwardable_candidate
+
+    assert _is_forwardable_candidate(candidate) is forward
+
+
+def test_candidate_type() -> None:
+    from custom_components.bticino_intercom.camera import _candidate_type
+
+    assert _candidate_type("candidate:3 1 udp 4 3.1.0.1 3478 typ relay raddr 9.4.1.2 rport 5") == "relay"
+    assert _candidate_type("garbage") == "unknown"
+
+
+async def test_unusable_candidate_is_neither_buffered_nor_sent(hass, mock_setup_entry) -> None:
+    """A dropped candidate never reaches the device, before or after the answer."""
+    from webrtc_models import RTCIceCandidateInit
+
+    camera = _get_webrtc_camera(hass, mock_setup_entry)
+    camera._ha_session_id = "sess"
+    camera._pending_candidates.clear()
+    camera._session_ready = False
+    mdns = RTCIceCandidateInit(candidate="candidate:1 1 udp 1 abcd.local 5 typ host", sdp_m_line_index=0)
+
+    await camera.async_on_webrtc_candidate("sess", mdns)
+    assert camera._pending_candidates == []
+
+    signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
+    signaling.send_candidate = AsyncMock()
+    camera._session_ready = True
+    camera._signaling_session_id = "sig"
+    await camera.async_on_webrtc_candidate("sess", mdns)
+    signaling.send_candidate.assert_not_awaited()
+
+    relay = RTCIceCandidateInit(
+        candidate="candidate:3 1 udp 4 3.1.0.1 3478 typ relay raddr 9.4.1.2 rport 5", sdp_m_line_index=0
+    )
+    await camera.async_on_webrtc_candidate("sess", relay)
+    signaling.send_candidate.assert_awaited_once()
