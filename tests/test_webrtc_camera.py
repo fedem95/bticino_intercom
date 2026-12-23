@@ -1,5 +1,6 @@
 """Tests for the BTicino WebRTC camera entity."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -167,7 +168,7 @@ async def test_answer_mode_when_active_call(
     }
 
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={"type": "ack", "status": "ok"})
     signaling.send_offer = AsyncMock(return_value="sess_new")
     signaling._is_connected = True
     signaling.is_connected = True
@@ -242,7 +243,7 @@ async def test_answering_marks_the_call_answered(
         "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
     }
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={"type": "ack", "status": "ok"})
     signaling.send_offer = AsyncMock(return_value="sess_new")
     signaling._is_connected = True
     signaling.is_connected = True
@@ -270,7 +271,7 @@ async def test_eos_view_of_a_ring_is_a_preview(
         "sdp": _DEVICE_OFFER_SDP,
     }
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={"type": "ack", "status": "ok"})
     signaling.send_offer = AsyncMock(return_value="sess_new")
     signaling._is_connected = True
     signaling.is_connected = True
@@ -285,6 +286,119 @@ async def test_eos_view_of_a_ring_is_a_preview(
     mark_call_answered.assert_not_called()
     # The view is recorded with its session, for the user's explicit answer.
     assert bridge_started.call_args.args[3] == "view-1"
+
+
+def _ringing_eos(hass: HomeAssistant, entry: MockConfigEntry, send_answer: AsyncMock):
+    """An EOS camera with a ring to answer, and the mock signaling that answers it."""
+    camera = _get_webrtc_camera(hass, entry)
+    camera.coordinator.data["modules"][camera.coordinator.main_device_id]["type"] = "BNCX"
+    camera.coordinator._active_call = {
+        "session_id": "sess_incoming",
+        "tag_id": "tag123",
+        "device_id": BRIDGE_MAC,
+        "module_id": camera._module_id,
+        "sdp": _DEVICE_OFFER_SDP,
+    }
+    signaling = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
+    signaling.send_answer = send_answer
+    signaling.send_candidate = AsyncMock()
+    signaling.send_terminate = AsyncMock()
+    signaling._is_connected = True
+    signaling.is_connected = True
+    return camera, signaling
+
+
+async def test_candidates_wait_for_the_answers_ack(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """Until the device acks the answer no candidate goes out, and its own reach the browser after the answer.
+
+    The device refuses a candidate that comes before it accepted the answer, and
+    the browser one that comes before it has the answer: both would be lost.
+    """
+    from homeassistant.components.camera.webrtc import WebRTCAnswer, WebRTCCandidate
+    from webrtc_models import RTCIceCandidateInit
+
+    acked = asyncio.Event()
+
+    async def slow_ack(*_args, **_kwargs):
+        await acked.wait()
+        return {"type": "ack", "status": "ok"}
+
+    camera, signaling = _ringing_eos(hass, mock_setup_entry, AsyncMock(side_effect=slow_ack))
+    messages: list = []
+    offer = hass.async_create_task(camera.async_handle_async_webrtc_offer(_CARD_OFFER_SDP, "view-1", messages.append))
+    while not signaling.send_answer.call_count:
+        await asyncio.sleep(0)
+
+    relay = "candidate:1 1 udp 41885439 203.0.113.7 50000 typ relay raddr 0.0.0.0 rport 0"
+    await camera.async_on_webrtc_candidate("view-1", RTCIceCandidateInit(candidate=relay, sdp_m_line_index=0))
+    await signaling._on_candidate(
+        "sess_incoming",
+        {"candidate": "candidate:1 1 UDP 2015363327 192.0.2.10 48089 typ host", "sdp_m_line_index": 0},
+    )
+    signaling.send_candidate.assert_not_awaited()
+    assert messages == []
+
+    acked.set()
+    await offer
+    assert [type(message) for message in messages] == [WebRTCAnswer, WebRTCCandidate]
+    signaling.send_candidate.assert_awaited_once_with(candidate=relay, sdp_m_line_index=0, session_id="sess_incoming")
+
+    # From here on the device's candidates go straight through.
+    await signaling._on_candidate("sess_incoming", {"candidate": "candidate:2", "sdp_m_line_index": 0})
+    assert [type(message) for message in messages] == [WebRTCAnswer, WebRTCCandidate, WebRTCCandidate]
+
+
+async def test_refused_answer_is_an_error_and_can_be_retried(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """A refused answer reaches the card as an error, and does not use up the ring."""
+    from homeassistant.components.camera.webrtc import WebRTCError
+
+    refusal = {"type": "ack", "status": "error", "error": {"code": 2, "message": "Invalid access_token"}}
+    camera, signaling = _ringing_eos(hass, mock_setup_entry, AsyncMock(return_value=refusal))
+    messages: list = []
+    with patch("custom_components.bticino_intercom.camera.async_bridge_started") as bridge_started:
+        await camera.async_handle_async_webrtc_offer(_CARD_OFFER_SDP, "view-1", messages.append)
+
+    assert [type(message) for message in messages] == [WebRTCError]
+    assert messages[0].code == "answer_refused"
+    assert "Invalid access_token" in messages[0].message
+    bridge_started.assert_not_called()
+    signaling.send_candidate.assert_not_awaited()
+
+    signaling.send_answer = AsyncMock(return_value={"type": "ack", "status": "ok"})
+    await camera.async_handle_async_webrtc_offer(_CARD_OFFER_SDP, "view-2", messages.append)
+    signaling.send_answer.assert_awaited_once()
+
+
+async def test_view_closed_while_the_answer_waits_is_given_back(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """Closing the view before the ack must not leave the device streaming to nobody."""
+    acked = asyncio.Event()
+
+    async def slow_ack(*_args, **_kwargs):
+        await acked.wait()
+        return {"type": "ack", "status": "ok"}
+
+    camera, signaling = _ringing_eos(hass, mock_setup_entry, AsyncMock(side_effect=slow_ack))
+    messages: list = []
+    offer = hass.async_create_task(camera.async_handle_async_webrtc_offer(_CARD_OFFER_SDP, "view-1", messages.append))
+    while not signaling.send_answer.call_count:
+        await asyncio.sleep(0)
+
+    camera.close_webrtc_session("view-1")
+    acked.set()
+    await offer
+    await hass.async_block_till_done()
+
+    signaling.send_terminate.assert_awaited_once_with("sess_incoming")
+    assert messages == []
 
 
 async def test_answer_mode_only_for_matching_module(
@@ -309,7 +423,7 @@ async def test_answer_mode_only_for_matching_module(
 
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
     signaling.send_offer = AsyncMock(return_value="sess_new")
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={"type": "ack", "status": "ok"})
     signaling._is_connected = True
     signaling.is_connected = True
 
@@ -354,7 +468,7 @@ async def test_offer_mode_when_no_active_call(
 
     # Mock signaling
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={"type": "ack", "status": "ok"})
     signaling.send_offer = AsyncMock(return_value="sess_new")
     signaling._is_connected = True
     signaling.is_connected = True

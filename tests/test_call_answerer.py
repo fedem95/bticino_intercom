@@ -6,7 +6,7 @@ import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -115,20 +115,28 @@ class FakeDevice:
     # which set_session_from_push has registered.
 
     session_id: str | None = None
+    acked = False
 
     def set_session_from_push(self, session_id: str, tag_id: str, correlation_id: str, device_id: str) -> None:
         self.sessions[session_id] = (tag_id, device_id)
         self.session_id = session_id
 
-    async def send_answer(self, sdp: str, session_id: str | None = None) -> None:
+    async def send_answer(
+        self, sdp: str, session_id: str | None = None, *, timeout: float = 10
+    ) -> dict[str, Any] | None:
         assert session_id == SESSION_ID
         assert session_id in self.sessions
         self.answers.append(sdp)
         await self.pc.setRemoteDescription(aiortc.RTCSessionDescription(sdp=sdp, type="answer"))
+        # The device takes a moment to accept it, and refuses candidates until then.
+        await asyncio.sleep(0.05)
+        self.acked = True
+        return {"type": "ack", "status": "ok"}
 
     async def send_candidate(self, candidate: str, sdp_m_line_index: int, session_id: str | None = None) -> None:
         from aiortc.sdp import candidate_from_sdp
 
+        assert self.acked, "Received ICE candidate before answer"
         assert session_id == SESSION_ID
         parsed = candidate_from_sdp(candidate.removeprefix("candidate:"))
         parsed.sdpMLineIndex = sdp_m_line_index
@@ -226,6 +234,60 @@ async def test_player_message_uses_pybticino_when_it_has_it() -> None:
     assert signaling.set_session_from_push.call_args.kwargs["session_id"] == SESSION_ID
     signaling.send_player.assert_awaited_once_with("unmute", session_id=SESSION_ID)
     signaling._send.assert_not_awaited()
+
+
+async def test_send_answer_reports_the_ack() -> None:
+    """Acked, nothing to wait for, too late and refused are told apart; other failures go up."""
+    from pybticino import PyBticinoException
+
+    signaling = SimpleNamespace(send_answer=AsyncMock(return_value={"type": "ack", "status": "ok"}))
+    assert await call_answerer.async_send_answer(signaling, "v=0\r\n", SESSION_ID) is True
+    signaling.send_answer.assert_awaited_once_with(
+        "v=0\r\n", session_id=SESSION_ID, timeout=call_answerer.ANSWER_ACK_WAIT
+    )
+
+    # The push carried no correlation id: there is no ack to match.
+    signaling.send_answer = AsyncMock(return_value=None)
+    assert await call_answerer.async_send_answer(signaling, "v=0\r\n", SESSION_ID) is False
+
+    # No ack in time: the ring is short, go on.
+    late = PyBticinoException("Timeout waiting for the ack")
+    late.__cause__ = TimeoutError()
+    signaling.send_answer = AsyncMock(side_effect=late)
+    assert await call_answerer.async_send_answer(signaling, "v=0\r\n", SESSION_ID) is False
+
+    signaling.send_answer = AsyncMock(
+        return_value={"type": "ack", "status": "error", "error": {"code": 21, "message": "Nil session"}}
+    )
+    with pytest.raises(call_answerer.CallAnswerError, match="Nil session"):
+        await call_answerer.async_send_answer(signaling, "v=0\r\n", SESSION_ID)
+
+    signaling.send_answer = AsyncMock(side_effect=PyBticinoException("Signaling socket closed"))
+    with pytest.raises(PyBticinoException, match="socket closed"):
+        await call_answerer.async_send_answer(signaling, "v=0\r\n", SESSION_ID)
+
+
+async def test_send_answer_times_out_with_the_real_client() -> None:
+    """The real client's timeout is the one that lets the call go on."""
+    from pybticino import SignalingClient
+
+    client = SignalingClient(MagicMock())
+    client._send = AsyncMock()
+    client.set_session_from_push(session_id=SESSION_ID, tag_id="tag-1", correlation_id="42", device_id=BRIDGE_MAC)
+    with patch.object(call_answerer, "ANSWER_ACK_WAIT", 0.05):
+        assert await call_answerer.async_send_answer(client, "v=0\r\n", SESSION_ID) is False
+    client._send.assert_awaited_once()
+
+    # And its ack, which echoes the ring's correlation id, is the one that ends the wait.
+    acks: list[asyncio.Task[None]] = []
+
+    async def ack_it(_message: dict[str, Any]) -> None:
+        ack = {"type": "ack", "correlation_id": "42", "status": "ok"}
+        acks.append(asyncio.create_task(client._handle_ack(ack)))
+
+    client._send = AsyncMock(side_effect=ack_it)
+    assert await call_answerer.async_send_answer(client, "v=0\r\n", SESSION_ID) is True
+    await asyncio.gather(*acks)
 
 
 async def test_other_bridges_are_left_as_they_were(hass: HomeAssistant, account: SimpleNamespace) -> None:
@@ -336,8 +398,9 @@ async def test_no_media_terminates_and_raises(
     async def drop_candidates(*_args: Any, **_kwargs: Any) -> None:
         return
 
-    async def keep_answer(sdp: str, session_id: str | None = None) -> None:
+    async def keep_answer(sdp: str, session_id: str | None = None, *, timeout: float = 10) -> dict[str, Any]:
         device.answers.append(sdp)  # never applied: no media can connect
+        return {"type": "ack", "status": "ok"}
 
     device.send_candidate = drop_candidates
     device.send_answer = keep_answer

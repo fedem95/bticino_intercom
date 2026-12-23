@@ -47,7 +47,8 @@ _LOGGER = logging.getLogger(__name__)
 # The device rings for about 30 s; an answer later than that finds no call.
 CONNECT_TIMEOUT = 20  # seconds from our answer to a connected media session
 DEFAULT_MAX_DURATION = 120  # seconds an answered call stays open at most
-ANSWER_SETTLE = 0.5  # seconds between our answer and our first candidate
+ANSWER_ACK_WAIT = 3  # seconds to wait for the ack of our answer (it took about 1 s on a Classe 300 EOS)
+ANSWER_SETTLE = 0.5  # seconds between our answer and our first candidate when there is no ack to wait for
 PREPARED_TTL = 60  # seconds a prepared, unused answer is kept (a ring lasts ~27 s)
 
 # ECDHE-RSA and plain RSA suites as a browser offers them, ECDSA first so a
@@ -197,6 +198,33 @@ ANSWERER_KEY = "call_answerer"
 # browser as the media peer: the app's preview. answer_call then only sends the
 # green handset's unmute on that session.
 BRIDGED_KEY = "bridged_call"
+
+
+async def async_send_answer(signaling: SignalingClient, sdp: str, session_id: str) -> bool:
+    """Answer the device's offer and wait until the device has accepted the answer.
+
+    A candidate that gets there first is refused ("Received ICE candidate before
+    answer") and lost, so none may be sent before this returns.
+
+    Returns True once the answer is acked. Returns False when there is no ack to
+    wait for (a push without a correlation id) or it does not come in time: a
+    ring lasts ~27 s, so the call goes on without it. Raises CallAnswerError
+    when the answer is refused.
+    """
+    started = asyncio.get_running_loop().time()
+    try:
+        ack = await signaling.send_answer(sdp, session_id=session_id, timeout=ANSWER_ACK_WAIT)
+    except Exception as err:
+        if not isinstance(err.__cause__, TimeoutError):
+            raise
+        _LOGGER.warning("Call %s: no ack of our answer within %ss; going on without it", session_id, ANSWER_ACK_WAIT)
+        return False
+    if ack is None:
+        return False
+    if error := ack.get("error"):
+        raise CallAnswerError(f"The answer was refused: {error.get('message', error)}")
+    _LOGGER.debug("Call %s: answer acked in %.1fs", session_id, asyncio.get_running_loop().time() - started)
+    return True
 
 
 async def async_send_player(signaling: SignalingClient, call: dict[str, Any], value: str) -> None:
@@ -640,10 +668,8 @@ class EosCallAnswerer:
         # Every send names this call's session; registering it first keeps it
         # known to the shared client after a reconnect in between.
         self._register_session()
-        await self._signaling.send_answer(answer_sdp, session_id=self.session_id)
-        # The server refuses candidates that reach it before it has processed
-        # the answer ("Received ICE candidate before answer"), so leave it a moment.
-        await asyncio.sleep(ANSWER_SETTLE)
+        if not await async_send_answer(self._signaling, answer_sdp, self.session_id):
+            await asyncio.sleep(ANSWER_SETTLE)
         for m_line, candidate in candidates:
             self._register_session()
             await self._signaling.send_candidate(candidate, m_line, session_id=self.session_id)

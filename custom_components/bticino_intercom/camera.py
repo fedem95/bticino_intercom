@@ -32,7 +32,13 @@ try:  # Home Assistant 2026.11 and later
 except ImportError:  # older releases have no native two-way audio
     CameraEntityCapabilities = None
 
-from .call_answerer import async_bridge_ended, async_bridge_started, current_answerer
+from .call_answerer import (
+    CallAnswerError,
+    async_bridge_ended,
+    async_bridge_started,
+    async_send_answer,
+    current_answerer,
+)
 from .const import ANSWER_BRIDGE_TYPES, DOMAIN, IMAGE_CACHE_SECONDS, SUBTYPE_EXTERNAL_UNIT
 from .coordinator import BticinoIntercomCoordinator
 from .utils import cleanup_orphaned_entities, format_timestamp_iso, get_module_subtype
@@ -1141,14 +1147,42 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 _LOGGER.debug(
                     "Received remote ICE candidate (m=%d, typ=%s)", sdp_m_line_index, _candidate_type(candidate_str)
                 )
-                send_message(
-                    WebRTCCandidate(
-                        RTCIceCandidateInit(
-                            candidate=candidate_str,
-                            sdp_m_line_index=sdp_m_line_index,
-                        )
+                message = WebRTCCandidate(
+                    RTCIceCandidateInit(
+                        candidate=candidate_str,
+                        sdp_m_line_index=sdp_m_line_index,
                     )
                 )
+                if held_candidates is not None:
+                    held_candidates.append(message)
+                else:
+                    send_message(message)
+
+            # The device's candidates while our answer to a ring waits for its
+            # ack: the browser has no answer yet, and would refuse them.
+            held_candidates: list[WebRTCCandidate] | None = None
+
+            async def answer_ring(call_session: str, device_answer: str, browser_answer: str) -> bool:
+                """Answer the ring's offer, then the browser's. False when that leaves no call to go on with."""
+                nonlocal held_candidates
+                held_candidates = []
+                try:
+                    await async_send_answer(self._signaling, device_answer, call_session)
+                except CallAnswerError as err:
+                    _LOGGER.warning("Call %s: %s", call_session, err)
+                    send_message(WebRTCError(code="answer_refused", message=str(err)))
+                    return False
+                if self._ha_session_id != session_id:
+                    # Closed or replaced while the answer awaited its ack: the
+                    # device took a view nobody is watching, so give it back.
+                    await self._terminate(call_session)
+                    return False
+                self._answered_call_session = call_session
+                send_message(WebRTCAnswer(answer=browser_answer))
+                for message in held_candidates:
+                    send_message(message)
+                held_candidates = None
+                return True
 
             async def on_event(sig_session_id: str, event_type: str, data: dict) -> None:
                 if self._is_foreign_session(sig_session_id):
@@ -1219,9 +1253,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                             ("answer to browser", browser_answer),
                         ):
                             _LOGGER.debug("Answer mode %s:\n%s", label, _sdp_digest(sdp))
-                    await self._signaling.send_answer(device_answer, session_id=call_session)
-                    self._answered_call_session = call_session
-                    send_message(WebRTCAnswer(answer=browser_answer))
+                    if not await answer_ring(call_session, device_answer, browser_answer):
+                        return
                     # This is the app's preview: who is at the door, while the
                     # indoor monitor keeps ringing. The call is not taken, so it
                     # is not marked answered: it still rings for the cards. Only
@@ -1230,17 +1263,15 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     async_bridge_started(self.hass, self.coordinator.entry.entry_id, answer_call, session_id)
                 else:
                     answer_sdp = self.convert_offer_to_answer_sdp(offer_sdp)
-                    await self._signaling.send_answer(answer_sdp, session_id=call_session)
-                    self._answered_call_session = call_session
-                    self.coordinator.mark_call_answered(self._module_id)
-
                     # Send the device's original offer to the browser as the "answer".
                     # The browser needs a remote SDP to complete the WebRTC handshake.
                     # The device's offer serves this role — it contains the device's
                     # media capabilities, ICE credentials, and DTLS fingerprint.
                     # Reorder m-lines to match the browser's offer (RFC 8829).
                     device_sdp = self._reorder_mlines(answer_call["sdp"], offer_sdp)
-                    send_message(WebRTCAnswer(answer=device_sdp))
+                    if not await answer_ring(call_session, answer_sdp, device_sdp):
+                        return
+                    self.coordinator.mark_call_answered(self._module_id)
             else:
                 # --- Offer mode: initiate on-demand call ---
                 _LOGGER.info("Sending WebRTC offer to device %s (module=%s)", device_id, self._module_id)
